@@ -7,9 +7,18 @@ WHISPER_DIR="${FLOW_DIR}/whisper.cpp"
 WHISPER_BIN="${WHISPER_DIR}/whisper"
 WHISPER_MODEL="${WHISPER_DIR}/models/ggml-base.en.bin"
 
-STATE_FILE="/tmp/hyprflow.state"
-AUDIO_FILE="/tmp/hyprflow.wav"
+# Private per-user runtime directory (mode 0700, cleared on logout) instead of
+# the shared /tmp, so other users can't read the recording or tamper with the
+# state file (which is sourced below).
+RUNTIME_DIR="${XDG_RUNTIME_DIR:?XDG_RUNTIME_DIR is not set}/hyprflow"
+STATE_FILE="${RUNTIME_DIR}/hyprflow.state"
+AUDIO_FILE="${RUNTIME_DIR}/hyprflow.wav"
 #=============================================================================
+
+# Files and directories created by this script and its children (pw-record)
+# are accessible only by this user (directories 0700, files 0600).
+umask 077
+mkdir -p "$RUNTIME_DIR" || exit 1
 
 FRAMES=(
   "⣾⣽⣻⢿⡿⣟⣯⣷"
@@ -51,13 +60,30 @@ stop_animation() {
   fi
 }
 
-if pgrep -f "pw-record.*hyprflow" >/dev/null 2>&1; then
-  pkill -SIGINT -f "pw-record.*hyprflow"
+# wtype turns \n, \t, \e and the other ASCII control characters (and DEL) into
+# special keys such as Enter, Tab, Escape, BackSpace and Delete; every other
+# character is typed as text. So only printable text may reach it:
+# - tabs and line breaks become spaces,
+# - all other ASCII control bytes and DEL are dropped (UTF-8 multibyte
+#   characters never contain bytes below 0x80, so accented letters are kept),
+# - C1 control characters (U+0080-U+009F) are dropped,
+# - leading and trailing spaces are trimmed.
+sanitize_text() {
+  tr '\t\n\v\f\r' '     ' |
+    tr -d '\000-\037\177' |
+    LC_ALL=C sed 's/\xc2[\x80-\x9f]//g; s/^ *//; s/ *$//'
+}
+
+if pgrep -u "$UID" -f "pw-record.*hyprflow" >/dev/null 2>&1; then
+  pkill -SIGINT -u "$UID" -f "pw-record.*hyprflow"
   stop_animation
-  TEXT=$("$WHISPER_BIN" -m "$WHISPER_MODEL" -f "$AUDIO_FILE" --no-prints --no-timestamps | sed 's/^[[:space:]]*//' | tr -d '\n')
-  echo "$TEXT" | wl-copy
-  wtype -M ctrl -M shift v -m shift -m ctrl
-  rm -f "$STATE_FILE"
+  TEXT=$("$WHISPER_BIN" -m "$WHISPER_MODEL" -f "$AUDIO_FILE" --no-prints --no-timestamps | sanitize_text)
+  rm -f "$STATE_FILE" "$AUDIO_FILE"
+  # Type the text directly (the clipboard is left untouched). "--" stops wtype
+  # from reading text that starts with "-" as an option such as -k or -M.
+  if [ -n "$TEXT" ]; then
+    wtype -- "$TEXT"
+  fi
 else
   start_animation
   pw-record --rate 16000 --channels 1 "$AUDIO_FILE" 2>/dev/null &
